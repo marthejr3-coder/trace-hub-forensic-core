@@ -37,6 +37,7 @@ import { useAuth } from "@/hooks/useAuth";
 import { gerarLaudoCaptureLinkPDF } from "@/lib/capture-link-pdf";
 import { useForensicAuthor } from "@/hooks/useForensicAuthor";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { getCaptureLinkUrl } from "@/lib/capture-link-url";
 
 interface Evidence {
   id: string;
@@ -176,7 +177,7 @@ export default function CaptureLinkGenerator() {
   };
 
   const copyLink = (token: string) => {
-    const url = `${window.location.origin}/capture-link/${token}`;
+    const url = getCaptureLinkUrl(token);
     navigator.clipboard.writeText(url);
     toast.success("Link copiado para a área de transferência!");
   };
@@ -856,7 +857,7 @@ export default function CaptureLinkGenerator() {
                 <div className="flex justify-center bg-white p-3 sm:p-6 rounded-2xl shadow-inner border-2 sm:border-4 border-slate-50 relative group max-w-full overflow-hidden">
                   <div className="w-full max-w-[220px] aspect-square">
                     <QRCodeSVG
-                      value={`${window.location.origin}/capture-link/${lastSession.token}`}
+                      value={getCaptureLinkUrl(lastSession.token)}
                       level="H"
                       includeMargin={true}
                       className="w-full h-full"
@@ -874,7 +875,7 @@ export default function CaptureLinkGenerator() {
                   <div className="flex gap-2">
                     <div className="relative flex-1 min-w-0">
                       <Input
-                        value={`${window.location.origin}/capture-link/${lastSession.token}`}
+                        value={getCaptureLinkUrl(lastSession.token)}
                         readOnly
                         className="pr-10 bg-muted/30 border-primary/20 font-mono text-xs h-11 truncate"
                       />
