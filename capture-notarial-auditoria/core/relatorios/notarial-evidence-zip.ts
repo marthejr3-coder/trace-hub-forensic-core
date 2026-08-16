@@ -1,22 +1,16 @@
 /**
  * notarial-evidence-zip.ts
  * ========================
- * Empacota, em UM único ZIP, tudo que o operador precisa juntar aos autos
- * a partir de qualquer aba do Capture Notarial:
+ * Empacota a evidência digital com manifesto canônico, hashes por artefato,
+ * artefatos de timestamp e instruções de verificação independente.
  *
- *   LEIA_PRIMEIRO.txt            o que é cada arquivo e o que juntar
- *   relatorio_evidencia.pdf      documento principal
- *   selo_opentimestamps.ots      selo Bitcoin (quando emitido)
- *   selo_rfc3161.tsr             carimbo de tempo qualificado (quando emitido)
- *   hash_sha256.txt              hash da evidência
- *   COMO_VERIFICAR.txt           roteiro ISO/IEC 27037 de conferência
- *   METODOLOGIA_TECNICA.txt      procedência da plataforma + cadeia de custódia
- *   midia/<arquivo>              vídeo, recorte .png, screenshots
- *
- * Regra rígida: nada é inventado. Se um selo não foi emitido, ele NÃO entra no
- * ZIP e o LEIA_PRIMEIRO.txt registra explicitamente a ausência.
+ * O master_hash é calculado sobre o JSON canônico do manifesto de payloads,
+ * nunca sobre um único arquivo. O hash do ZIP final é calculado depois da
+ * serialização e retornado ao chamador, pois incluir o próprio hash dentro do
+ * ZIP criaria uma referência circular.
  */
 import JSZip from 'jszip';
+import { canonicalStringify, sha256Hex, sha256OfBlob } from '@/core/integridade/hash';
 import { buildIso27037TextBlock } from '@/lib/iso27037-verification-block';
 import { buildPlatformProvenanceTextBlock, loadPlatformProvenance } from '@/lib/platform-provenance';
 import { buildCustodyBlockTextBlock } from '@/lib/forensic-custody-block';
@@ -29,12 +23,14 @@ export interface NotarialZipMedia {
 }
 
 export interface NotarialEvidenceZipInput {
-  /** Prefixo do nome do ZIP e rótulo da coleta (ex.: 'ata-notarial'). */
+  /** Prefixo do nome do ZIP e rótulo da coleta. */
   prefix: string;
-  /** Título humano do tipo de coleta (ex.: 'Ata Notarial Digital'). */
+  /** Título humano do tipo de coleta. */
   label: string;
-  /** SHA-256 da evidência. */
+  /** SHA-256 do arquivo principal/evidência primária. */
   evidenceHash: string;
+  /** ID da sessão; usado no manifesto e na cadeia de custódia. */
+  sessionId?: string | null;
   /** PDF principal já renderizado (blob ou base64 sem prefixo). */
   pdfBase64?: string | null;
   pdfBlob?: Blob | null;
@@ -49,12 +45,49 @@ export interface NotarialEvidenceZipInput {
   blockTime?: string | null;
   calendars?: string[];
   media?: NotarialZipMedia[];
-  /** Metadados livres da coleta (URL alvo, duração, operador...). */
-  meta?: Record<string, string | number | null | undefined>;
+  /** Metadados livres da coleta. */
+  meta?: Record<string, string | number | boolean | null | undefined>;
   operatorName?: string | null;
   startedAt?: string | null;
   finishedAt?: string | null;
 }
+
+type PayloadRole = 'report' | 'timestamp_ots' | 'timestamp_rfc3161' | 'media';
+
+type PayloadRecord = {
+  path: string;
+  role: PayloadRole;
+  size_bytes: number;
+  sha256: string;
+  sha512: string;
+};
+
+type PackageManifestCore = {
+  schema: 'trace-hub/evidence-package-manifest';
+  schema_version: '1.0';
+  session_id: string | null;
+  label: string;
+  prefix: string;
+  primary_evidence_sha256: string;
+  operator_name: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  meta: Record<string, string | number | boolean | null>;
+  artifacts: PayloadRecord[];
+  anchors: {
+    ots_present: boolean;
+    rfc3161_present: boolean;
+    ots_sha256: string | null;
+    bitcoin_block_height: number | null;
+    bitcoin_block_hash: string | null;
+    bitcoin_merkle_root: string | null;
+    bitcoin_block_time: string | null;
+  };
+  master_hash_algorithm: 'SHA-256';
+  master_hash_input: 'canonical_json(manifest_without_master_hash)';
+};
+
+type PackageManifest = PackageManifestCore & { master_hash: string };
 
 export function base64ToBytes(b64: string): Uint8Array {
   const bin = atob(b64);
@@ -63,16 +96,40 @@ export function base64ToBytes(b64: string): Uint8Array {
   return out;
 }
 
-const OTS_FILENAME = 'selo_opentimestamps.ots';
-const TSR_FILENAME = 'selo_rfc3161.tsr';
+const OTS_FILENAME = 'selos/selo_opentimestamps.ots';
+const TSR_FILENAME = 'selos/selo_rfc3161.tsr';
 
-function buildLeiaPrimeiro(input: NotarialEvidenceZipInput, pdfName: string, hasOts: boolean, hasTsr: boolean): string {
+async function sha512Hex(input: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-512', input);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function cleanMeta(meta: NotarialEvidenceZipInput['meta']): Record<string, string | number | boolean | null> {
+  return Object.fromEntries(
+    Object.entries(meta || {}).filter(([, value]) => value !== undefined) as Array<
+      [string, string | number | boolean | null]
+    >,
+  );
+}
+
+function buildLeiaPrimeiro(
+  input: NotarialEvidenceZipInput,
+  pdfName: string,
+  hasOts: boolean,
+  hasTsr: boolean,
+  manifest: PackageManifest,
+): string {
   const lines: string[] = [];
   lines.push('LEIA PRIMEIRO — PACOTE COMPLETO DA PROVA DIGITAL');
   lines.push('='.repeat(70));
   lines.push('');
   lines.push(`Coleta:          ${input.label}`);
-  lines.push(`Hash evidência:  ${input.evidenceHash}`);
+  lines.push(`Sessão:          ${input.sessionId || 'não informada'}`);
+  lines.push(`Hash primário:   ${input.evidenceHash}`);
+  lines.push(`Master hash:     ${manifest.master_hash}`);
+  lines.push('Master input:    canonical_json(manifest_without_master_hash)');
   if (input.operatorName) lines.push(`Operador:        ${input.operatorName}`);
   if (input.startedAt) lines.push(`Início:          ${input.startedAt}`);
   lines.push(`Gerado em:       ${new Date().toISOString()}`);
@@ -83,110 +140,144 @@ function buildLeiaPrimeiro(input: NotarialEvidenceZipInput, pdfName: string, has
   }
   lines.push('');
   lines.push('-'.repeat(70));
-  lines.push('O QUE JUNTAR AOS AUTOS');
+  lines.push('ARQUIVOS DE INTEGRIDADE');
   lines.push('-'.repeat(70));
   lines.push('');
-  lines.push(`1. ${pdfName}`);
-  lines.push('   Documento principal. É este arquivo que se junta como prova.');
+  lines.push('manifest.json — manifesto canônico de todos os payloads');
+  lines.push('manifest.sha256.txt — hash do manifesto e lista de hashes dos payloads');
+  lines.push('master-hash.txt — master hash da sessão');
+  lines.push('package-integrity.txt — instruções para registrar o hash externo do ZIP');
   lines.push('');
-  if (hasOts) {
-    lines.push(`2. ${OTS_FILENAME}`);
-    lines.push('   Selo OpenTimestamps (ancoragem em blockchain Bitcoin).');
-    lines.push('   Verificação independente: ots verify ' + OTS_FILENAME);
-    if (input.blockHeight != null) {
-      lines.push(`   Bloco Bitcoin confirmado: #${input.blockHeight}`);
-    } else {
-      lines.push('   Confirmação em bloco Bitcoin ocorre em 1 a 6 horas (tempo do');
-      lines.push('   protocolo). O selo já é válido e verificável desde a emissão.');
-    }
-    lines.push('');
-  } else {
-    lines.push('2. selo_opentimestamps.ots — NÃO INCLUÍDO');
-    lines.push('   O selo OpenTimestamps ainda não havia sido emitido no momento');
-    lines.push('   deste download. Repita o download após a emissão do selo.');
-    lines.push('');
-  }
-  if (hasTsr) {
-    lines.push(`3. ${TSR_FILENAME}`);
-    lines.push('   Carimbo de tempo qualificado RFC 3161 (FreeTSA). Tem validade');
-    lines.push('   legal imediata e é prova autônoma de temporalidade.');
-    lines.push('');
-  } else {
-    lines.push('3. selo_rfc3161.tsr — NÃO INCLUÍDO');
-    lines.push('   O carimbo RFC 3161 não havia sido emitido no momento deste');
-    lines.push('   download.');
-    lines.push('');
-  }
-  lines.push('4. hash_sha256.txt');
-  lines.push('   Impressão digital criptográfica da evidência (SHA-256).');
+  lines.push('ARQUIVOS PRINCIPAIS');
+  lines.push(`${pdfName} — relatório/documento principal`);
+  if (hasOts) lines.push(`${OTS_FILENAME} — prova OpenTimestamps/Bitcoin`);
+  else lines.push(`${OTS_FILENAME} — NÃO INCLUÍDO; selo não emitido no momento da geração`);
+  if (hasTsr) lines.push(`${TSR_FILENAME} — resposta de timestamp RFC 3161`);
+  else lines.push(`${TSR_FILENAME} — NÃO INCLUÍDO; selo não emitido no momento da geração`);
   lines.push('');
-  const media = input.media || [];
-  if (media.length > 0) {
-    lines.push('5. midia/');
-    media.forEach((m) => {
-      lines.push(`   • ${m.filename}${m.description ? ' — ' + m.description : ''}`);
-    });
-    lines.push('');
-  }
-  lines.push('Documentos de apoio (não precisam ser juntados, servem ao');
-  lines.push('contraditório): COMO_VERIFICAR.txt e METODOLOGIA_TECNICA.txt.');
+  lines.push('O master hash representa o manifesto canônico, não um arquivo individual.');
+  lines.push('O hash do ZIP final deve ser calculado após o download e registrado');
+  lines.push('externamente no termo de arrecadação ou protocolo de custódia.');
   lines.push('');
-  lines.push('='.repeat(70));
   lines.push('LIMITES: este pacote atesta a integridade do que foi capturado e a');
-  lines.push('cadeia de custódia desde a captura — não a autenticidade do');
-  lines.push('conteúdo de origem, assim como a autenticação cartorial atesta a');
-  lines.push('cópia e não o documento-fonte.');
+  lines.push('cadeia de custódia desde a captura — não a autenticidade do conteúdo');
+  lines.push('de origem, autoria ou veracidade material dos fatos.');
   return lines.join('\n');
 }
 
 export async function buildNotarialEvidenceZip(
   input: NotarialEvidenceZipInput,
-): Promise<{ blob: Blob; filename: string }> {
+): Promise<{
+  blob: Blob;
+  filename: string;
+  masterHash: string;
+  packageSha256: string;
+  manifest: PackageManifest;
+}> {
   const zip = new JSZip();
+  const payloads: PayloadRecord[] = [];
   const shortHash = (input.evidenceHash || '').slice(0, 12) || 'sem-hash';
   const pdfName = input.pdfFilename || 'relatorio_evidencia.pdf';
 
-  // PDF principal
+  const addPayload = async (path: string, value: Blob | Uint8Array, role: PayloadRole) => {
+    const bytes = value instanceof Blob ? new Uint8Array(await value.arrayBuffer()) : value;
+    const sha256 = await sha256Hex(bytes);
+    const sha512 = await sha512Hex(bytes);
+    zip.file(path, bytes);
+    payloads.push({ path, role, size_bytes: bytes.byteLength, sha256, sha512 });
+  };
+
   if (input.pdfBlob) {
-    zip.file(pdfName, input.pdfBlob);
+    await addPayload(`arquivos_originais/${pdfName}`, input.pdfBlob, 'report');
   } else if (input.pdfBase64) {
-    zip.file(pdfName, base64ToBytes(input.pdfBase64));
+    await addPayload(`arquivos_originais/${pdfName}`, base64ToBytes(input.pdfBase64), 'report');
   }
 
-  // Selos
   let hasOts = false;
   if (input.otsBase64) {
     try {
-      zip.file(OTS_FILENAME, base64ToBytes(input.otsBase64));
+      await addPayload(OTS_FILENAME, base64ToBytes(input.otsBase64), 'timestamp_ots');
       hasOts = true;
-      if (input.otsSha256) {
-        zip.file(`${OTS_FILENAME}.sha256.txt`, `${input.otsSha256}  ${OTS_FILENAME}\n`);
-      }
     } catch (e) {
       console.warn('[notarial-zip] .ots decode falhou', e);
     }
   }
+
   let hasTsr = false;
   if (input.tsrBase64) {
     try {
-      zip.file(TSR_FILENAME, base64ToBytes(input.tsrBase64));
+      await addPayload(TSR_FILENAME, base64ToBytes(input.tsrBase64), 'timestamp_rfc3161');
       hasTsr = true;
     } catch (e) {
       console.warn('[notarial-zip] .tsr decode falhou', e);
     }
   }
 
-  // Hash da evidência
-  zip.file('hash_sha256.txt', `${input.evidenceHash}  ${pdfName}\n`);
-
-  // Mídia
-  const media = input.media || [];
-  if (media.length > 0) {
-    const folder = zip.folder('midia');
-    media.forEach((m) => folder?.file(m.filename, m.blob));
+  for (const media of input.media || []) {
+    await addPayload(`arquivos_originais/${media.filename}`, media.blob, 'media');
   }
 
-  // Roteiro de verificação independente (ISO/IEC 27037)
+  const manifestCore: PackageManifestCore = {
+    schema: 'trace-hub/evidence-package-manifest',
+    schema_version: '1.0',
+    session_id: input.sessionId || null,
+    label: input.label,
+    prefix: input.prefix,
+    primary_evidence_sha256: input.evidenceHash,
+    operator_name: input.operatorName || null,
+    started_at: input.startedAt || null,
+    finished_at: input.finishedAt || null,
+    meta: cleanMeta(input.meta),
+    artifacts: [...payloads].sort((a, b) => a.path.localeCompare(b.path)),
+    anchors: {
+      ots_present: hasOts,
+      rfc3161_present: hasTsr,
+      ots_sha256: input.otsSha256 || null,
+      bitcoin_block_height: input.blockHeight ?? null,
+      bitcoin_block_hash: input.blockHash || null,
+      bitcoin_merkle_root: input.blockMerkleRoot || null,
+      bitcoin_block_time: input.blockTime || null,
+    },
+    master_hash_algorithm: 'SHA-256',
+    master_hash_input: 'canonical_json(manifest_without_master_hash)',
+  };
+
+  const masterHash = await sha256Hex(canonicalStringify(manifestCore));
+  const manifest: PackageManifest = { ...manifestCore, master_hash: masterHash };
+  const manifestJson = `${JSON.stringify(manifest, null, 2)}\n`;
+  const manifestSha256 = await sha256Hex(manifestJson);
+
+  zip.file('manifest.json', manifestJson);
+  zip.file('manifest.sha256.txt', `${manifestSha256}  manifest.json\n`);
+  zip.file('master-hash.txt', `${masterHash}  manifest.json (canonical JSON sem master_hash)\n`);
+  zip.file(
+    'MANIFEST.sha256.txt',
+    payloads
+      .slice()
+      .sort((a, b) => a.path.localeCompare(b.path))
+      .map((entry) => `${entry.sha256}  ${entry.path}`)
+      .concat(`${manifestSha256}  manifest.json`)
+      .join('\n') + '\n',
+  );
+  zip.file(
+    'package-integrity.txt',
+    [
+      'INTEGRIDADE DO PACOTE',
+      '======================',
+      '',
+      `Master hash da sessão: ${masterHash}`,
+      `Hash SHA-256 de manifest.json: ${manifestSha256}`,
+      '',
+      'O SHA-256 do ZIP final deve ser calculado depois do download, pois',
+      'incluir o próprio hash dentro do ZIP criaria referência circular.',
+      'Registre o hash do ZIP no termo de arrecadação/protocolo de custódia.',
+      'Este contêiner não é criptografado; integridade e confidencialidade',
+      'são propriedades distintas e devem ser tratadas separadamente.',
+      '',
+    ].join('\n'),
+  );
+
+  zip.file('hash_sha256.txt', `${input.evidenceHash}  ${pdfName}\n`);
   zip.file(
     'COMO_VERIFICAR.txt',
     buildIso27037TextBlock({
@@ -198,10 +289,10 @@ export async function buildNotarialEvidenceZip(
       blockTime: input.blockTime ?? null,
       calendars: input.calendars,
       otsFilename: OTS_FILENAME,
-    }),
+    }) +
+      `\n\nMaster hash: ${masterHash}\nVerifique manifest.json com canonical_json e SHA-256.\n`,
   );
 
-  // Metodologia + procedência + cadeia de custódia
   try {
     const prov = await loadPlatformProvenance();
     zip.file(
@@ -209,12 +300,12 @@ export async function buildNotarialEvidenceZip(
       buildPlatformProvenanceTextBlock(prov) +
         '\n\n' +
         buildCustodyBlockTextBlock({
-          sessionId: input.evidenceHash,
+          sessionId: input.sessionId || masterHash,
           startedAt: input.startedAt || null,
           finishedAt: input.finishedAt || new Date().toISOString(),
           operatorName: input.operatorName || null,
-          artifactCount: 1 + media.length,
-          masterHash: input.evidenceHash,
+          artifactCount: payloads.length,
+          masterHash,
           masterHashValid: true,
           chainIntact: true,
           anchors: [
@@ -228,9 +319,10 @@ export async function buildNotarialEvidenceZip(
     console.warn('[notarial-zip] metodologia/procedência indisponível', e);
   }
 
-  zip.file('LEIA_PRIMEIRO.txt', buildLeiaPrimeiro(input, pdfName, hasOts, hasTsr));
+  zip.file('LEIA_PRIMEIRO.txt', buildLeiaPrimeiro(input, pdfName, hasOts, hasTsr, manifest));
 
   const blob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
-  const filename = `relatorio_evidencia_${input.prefix}_${shortHash}.zip`;
-  return { blob, filename };
+  const packageSha256 = await sha256OfBlob(blob);
+  const filename = `relatorio_evidencia_${input.prefix}_${masterHash.slice(0, 12) || shortHash}.zip`;
+  return { blob, filename, masterHash, packageSha256, manifest };
 }
